@@ -86,7 +86,11 @@ impl PacketBuilder {
 
         let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
 
-        let number = PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0));
+        let number = PacketNumber::new_with_min_len(
+            exact_number,
+            space.largest_acked_packet.unwrap_or(0),
+            conn.config.min_packet_number_len,
+        );
         let header = match space_id {
             SpaceId::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
@@ -103,7 +107,7 @@ impl PacketBuilder {
                 src_cid: conn.handshake_cid,
                 dst_cid,
                 number,
-                version,
+                version: conn.orig_version,
             },
             SpaceId::Handshake => Header::Long {
                 ty: LongType::Handshake,
@@ -123,8 +127,23 @@ impl PacketBuilder {
                 version,
             }),
         };
+        if let Some(flight) = conn
+            .sent_flight
+            .as_mut()
+            .filter(|_| conn.stats.udp_rx.datagrams == 0)
+        {
+            match &header {
+                Header::Initial(_) => flight.packets.push((exact_number, number.len() as u8)),
+                Header::Long {
+                    ty: LongType::ZeroRtt,
+                    ..
+                } => flight.zero_rtt = true,
+                _ => {}
+            }
+        }
         let partial_encode = header.encode(buffer);
-        if conn.peer_params.grease_quic_bit && conn.rng.random() {
+        if conn.peer_params.grease_quic_bit && conn.send_greased_quic_bit && conn.rng.random()
+        {
             buffer[partial_encode.start] ^= FIXED_BIT;
         }
 
